@@ -293,6 +293,9 @@ struct sdhci_msm_host {
 	struct sdhci_msm_bus_vote_data *bus_vote_data;
 	struct delayed_work bus_vote_work;
 	struct delayed_work clk_gating_work;
+#if IS_ENABLED(CONFIG_T_PRODUCT_INFO)
+	struct delayed_work device_info_work;
+#endif
 	struct delayed_work pmqos_unvote_work;
 	struct workqueue_struct *workq;	/* QoS work queue */
 	struct sdhci_msm_qos_req *sdhci_qos;

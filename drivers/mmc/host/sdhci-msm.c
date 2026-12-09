@@ -45,6 +45,11 @@
 #endif
 #include "sdhci-msm.h"
 
+#if IS_ENABLED(CONFIG_T_PRODUCT_INFO)
+#include <linux/mmc/slot-gpio.h>
+#include "../../device_info/dev_info.h"
+#endif
+
 #define CORE_MCI_VERSION		0x50
 #define CORE_VERSION_MAJOR_SHIFT	28
 #define CORE_VERSION_MAJOR_MASK		(0xf << CORE_VERSION_MAJOR_SHIFT)
@@ -4624,8 +4629,32 @@ static ssize_t dbg_state_show(struct device *dev,
 
 static DEVICE_ATTR_RW(dbg_state);
 
+#if 0//IS_ENABLED(CONFIG_T_PRODUCT_INFO)
+/* node:
+/sys/devices/platform/soc/4784000.sdhci/qcom/catto_state
+*/
+static ssize_t catto_state_show(struct device *dev,
+			struct device_attribute *attr, char *buf)
+{
+	struct sdhci_host *host = dev_get_drvdata(dev);
+	struct mmc_host *mmc = host->mmc;
+
+	if(mmc_gpio_get_cd(mmc) == 1)
+	{
+		return sprintf(buf,"1");
+	}
+
+	return sprintf(buf,"0");
+}
+
+static DEVICE_ATTR_RO(catto_state);
+#endif
+
 static struct attribute *sdhci_msm_sysfs_attrs[] = {
 	&dev_attr_dbg_state.attr,
+#if 0//IS_ENABLED(CONFIG_T_PRODUCT_INFO)
+	&dev_attr_catto_state.attr,
+#endif
 	NULL
 };
 
@@ -5035,6 +5064,117 @@ static void partial_init(void *unused, struct mmc_host *host, bool *partial_init
 
 }
 
+#if IS_ENABLED(CONFIG_T_PRODUCT_INFO)
+static int get_catto_state_info(char *buf, void *arg0)
+{
+	struct device *dev = (struct device *)arg0;
+	struct sdhci_host *host = dev_get_drvdata(dev);
+	struct mmc_host *mmc = host->mmc;
+
+	if(mmc_gpio_get_cd(mmc) == 1)
+	{
+		return sprintf(buf,"1");
+	}
+
+	return sprintf(buf,"0");
+}
+
+static void device_info_work_func(struct work_struct *work)
+{
+	struct sdhci_msm_host *msm_host = container_of(work,
+			struct sdhci_msm_host, device_info_work.work);
+	struct sdhci_host *host = mmc_priv(msm_host->mmc);
+	char romSize[8] = {0};
+	char ramSize[8] = {0};
+	char tempID[64] = {0};
+	char vndrName[16] = {0};
+
+	struct sysinfo ram_info;
+
+	if (!host || !host->mmc || !host->mmc->card)
+		return;
+
+	si_meminfo(&ram_info);
+
+	if(ram_info.totalram > 1572864 )
+		strcpy(ramSize , "8GB");
+	else if(ram_info.totalram > 1048576)
+		strcpy(ramSize , "6GB");
+	else if(ram_info.totalram > 786432)
+		strcpy(ramSize , "4GB");
+	else if(ram_info.totalram > 524288)
+		strcpy(ramSize , "3GB");
+	else if(ram_info.totalram > 262144)
+		strcpy(ramSize , "2GB");
+	else if(ram_info.totalram > 131072)
+		strcpy(ramSize , "1GB");
+	else
+		strcpy(ramSize , "512MB");
+
+#define K(x) ((x) << (PAGE_SHIFT - 10))
+
+	if(host->mmc->card->ext_csd.sectors > 134217728)
+		strcpy(romSize , "128GB");
+	else if(host->mmc->card->ext_csd.sectors > 67108864)
+		strcpy(romSize , "64GB");
+	else if(host->mmc->card->ext_csd.sectors > 33554432)
+		strcpy(romSize , "32GB");
+	else if(host->mmc->card->ext_csd.sectors > 16777216)
+		strcpy(romSize , "16GB");
+	else if(host->mmc->card->ext_csd.sectors > 8388608)
+		strcpy(romSize , "8GB");
+	else
+		strcpy(romSize , "4GB");
+
+	memset(tempID, 0, sizeof(tempID));
+	sprintf(tempID, "0x%06x ", host->mmc->card->cid.manfid);
+	pr_info("emmc manfid is %s, total ram = %ld, emmc capacity =%d\n",tempID, K(ram_info.totalram), host->mmc->card->csd.capacity);
+
+	if(strncasecmp((const char *)tempID, "0x000090", 8) == 0)
+		strcpy(vndrName , "Hynix");
+	else if(strncasecmp((const char *)tempID, "0x000015", 8) == 0)
+		strcpy(vndrName , "Samsung");
+	else if(strncasecmp((const char *)tempID, "0x000045", 8) == 0)
+		strcpy(vndrName , "Sandisk");
+	else if(strncasecmp((const char *)tempID, "0x000070", 8) == 0)
+		strcpy(vndrName , "Kingston");
+	else if(strncasecmp((const char *)tempID, "0x000088", 8) == 0)
+		strcpy(vndrName , "Foresee");
+	else if(strncasecmp((const char *)tempID, "0x0000f4", 8) == 0)
+		strcpy(vndrName , "Biwin");
+	else if(strncasecmp((const char *)tempID, "0x000005", 8) == 0)
+		strcpy(vndrName , "Nanya");
+	else if(strncasecmp((const char *)tempID, "0x0000df", 8) == 0)
+		strcpy(vndrName , "SCY");
+	else if(strncasecmp((const char *)tempID, "0x000003", 8) == 0)
+		strcpy(vndrName , "SanDisk");
+	else if(strncasecmp((const char *)tempID, "0x0000d6", 8) == 0)
+		strcpy(vndrName , "Foresee");
+	else if(strncasecmp((const char *)tempID, "0x0000c4", 8) == 0)
+		strcpy(vndrName , "TWSC");
+	else if(strncasecmp((const char *)tempID, "0x0000ab", 8) == 0)
+		strcpy(vndrName , "Biwin");
+	else
+		strcpy(vndrName, tempID);
+
+	if(host->mmc->card->type == 0) {//emmc
+		memset(tempID, 0, sizeof(tempID));
+		sprintf(tempID,"EMMC:%s_%s+%s", vndrName, romSize, ramSize);
+		FULL_PRODUCT_DEVICE_INFO(ID_FLASH, tempID);
+	}
+#if 0
+	else if (host->mmc->card->type == 1) {
+		FULL_PRODUCT_DEVICE_CB(ID_CATTO, get_catto_state_info, host);
+		memset(tempID, 0, sizeof(tempID));
+		memset(romSize, 0, sizeof(romSize));//sd card
+		sprintf(romSize,"%dGB",(host->mmc->card->csd.capacity << (host->mmc->card->csd.read_blkbits - 9)) /(2*1000*1000));
+		sprintf(tempID,"SD:%s", romSize);
+		FULL_PRODUCT_DEVICE_INFO(ID_SD, tempID);
+	}
+#endif
+}
+#endif
+
 static int sdhci_msm_probe(struct platform_device *pdev)
 {
 	struct sdhci_host *host;
@@ -5412,6 +5552,15 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 		register_trace_android_rvh_mmc_cache_card_properties(mmc_cache_card, NULL);
 		register_trace_android_rvh_partial_init(partial_init, NULL);
 	}
+
+#if IS_ENABLED(CONFIG_T_PRODUCT_INFO)
+	INIT_DELAYED_WORK(&msm_host->device_info_work, device_info_work_func);
+	schedule_delayed_work(&msm_host->device_info_work, msecs_to_jiffies(5000));
+	if (!strcmp(mmc_hostname(host->mmc), "mmc1")) {
+		FULL_PRODUCT_DEVICE_CB(ID_CATTO, get_catto_state_info, dev);
+	}
+#endif
+
 	return 0;
 
 pm_runtime_disable:

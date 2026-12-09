@@ -14,6 +14,7 @@
 #include <linux/soc/qcom/fsa4480-i2c.h>
 #include <linux/iio/consumer.h>
 #include <linux/qti-regmap-debugfs.h>
+#include <linux/of_gpio.h>
 
 #define FSA4480_I2C_NAME	"fsa4480-driver"
 
@@ -31,6 +32,11 @@
 #define FSA4480_DELAY_L_AGND    0x10
 #define FSA4480_RESET           0x1E
 
+#undef dev_dbg
+#define dev_dbg dev_info
+#undef pr_debug
+#define pr_debug pr_info
+
 struct fsa4480_priv {
 	struct regmap *regmap;
 	struct device *dev;
@@ -42,7 +48,12 @@ struct fsa4480_priv {
 	struct blocking_notifier_head fsa4480_notifier;
 	struct mutex notification_lock;
 	u32 use_powersupply;
+	int usb_phy_ps_headset_gpio;
 };
+
+struct fsa4480_priv *fsa_priv_global;
+void fsa4480_headset_switch_in(void);
+void fsa4480_headset_switch_out(void);
 
 struct fsa4480_reg_val {
 	u16 reg;
@@ -110,6 +121,43 @@ static int fsa4480_usbc_event_changed_psupply(struct fsa4480_priv *fsa_priv,
 
 	return 0;
 }
+
+static int fsa4480_usbc_event_changed_tcpc(enum typec_accessory acc)
+{
+	struct device *dev;
+	//enum typec_accessory acc = ((struct ucsi_glink_constat_info *)ptr)->acc;
+	struct fsa4480_priv *fsa_priv = fsa_priv_global;
+	if (!fsa_priv) {
+		dev_dbg(dev,"%s:fsa_priv NULL",__func__);
+		return -EINVAL;
+	}
+	dev = fsa_priv->dev;
+	if (!dev)
+		return -EINVAL;
+
+	//dev_dbg(dev, "%s: USB change event received, supply mode %d, usbc mode %ld, expected %d\n",
+	//		__func__, acc, fsa_priv->usbc_mode.counter,
+	//		TYPEC_ACCESSORY_AUDIO);
+	dev_dbg(dev,"%s:acc:%d",__func__,acc);
+	switch (acc) {
+	case TYPEC_ACCESSORY_AUDIO:
+	case TYPEC_ACCESSORY_NONE:
+		if (atomic_read(&(fsa_priv->usbc_mode)) == acc)
+			break; /* filter notifications received before */
+		atomic_set(&(fsa_priv->usbc_mode), acc);
+
+		dev_dbg(dev, "%s: queueing usbc_analog_work\n",
+			__func__);
+		pm_stay_awake(fsa_priv->dev);
+		queue_work(system_freezable_wq, &fsa_priv->usbc_analog_work);
+		break;
+	default:
+		break;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL(fsa4480_usbc_event_changed_tcpc);
 
 static int fsa4480_usbc_event_changed_ucsi(struct fsa4480_priv *fsa_priv,
 				      unsigned long evt, void *ptr)
@@ -253,6 +301,11 @@ static int fsa4480_usbc_analog_setup_switches_ucsi(
 		/* notify call chain on event */
 		blocking_notifier_call_chain(&fsa_priv->fsa4480_notifier,
 					     mode, NULL);
+		usleep_range(1000,1005);
+		regmap_write(fsa_priv->regmap, 0x12, 0x45);
+		usleep_range(1000,1005);
+		dev_dbg(dev,"set 0x12 done");
+		fsa4480_headset_switch_in();
 		break;
 	case TYPEC_ACCESSORY_NONE:
 		/* notify call chain on event */
@@ -261,6 +314,10 @@ static int fsa4480_usbc_analog_setup_switches_ucsi(
 
 		/* deactivate switches */
 		fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
+		dev_dbg(dev,"TYPEC_ACCESSORY_NONE");
+		fsa4480_headset_switch_out();
+		//usleep_range(1000,1005);
+		//fsa4480_headset_switch_in();
 		break;
 	default:
 		/* ignore other usb connection modes */
@@ -472,6 +529,57 @@ static void fsa4480_update_reg_defaults(struct regmap *regmap)
 				   fsa_reg_i2c_defaults[i].val);
 }
 
+void fsa4480_headset_switch_in(void)
+{
+    gpio_direction_output(fsa_priv_global->usb_phy_ps_headset_gpio, 0);
+}
+EXPORT_SYMBOL(fsa4480_headset_switch_in);
+
+void fsa4480_headset_switch_out(void)
+{
+    gpio_direction_output(fsa_priv_global->usb_phy_ps_headset_gpio, 1);
+}
+EXPORT_SYMBOL(fsa4480_headset_switch_out);
+
+static int fsa4480_parse_dt(struct fsa4480_priv *priv)
+{
+    struct device_node *np = priv->dev->of_node;
+
+    priv->usb_phy_ps_headset_gpio = of_get_named_gpio(np, "usb-phy-ps-headset-gpio", 0);
+    if (!gpio_is_valid(priv->usb_phy_ps_headset_gpio))
+        pr_err("%s: failed to read node of usbc-audio-en-gpio\n", __func__);
+
+
+    pr_info("%s: usb_phy_ps_headset_gpio=%d\n", __func__,
+            priv->usb_phy_ps_headset_gpio);
+
+    return 0;
+}
+
+static int fsa4480_hw_init(struct fsa4480_priv *priv)
+{
+    int ret;
+
+    if (gpio_is_valid(priv->usb_phy_ps_headset_gpio))
+    {
+        ret = devm_gpio_request(priv->dev, priv->usb_phy_ps_headset_gpio, "usb_phy_ps_headset");
+        if (ret)
+        {
+            pr_err("Failed to request usbc_audio_en gpio %d:, err: %d\n", priv->usb_phy_ps_headset_gpio, ret);
+            goto exit;
+        }
+
+        gpio_direction_output(priv->usb_phy_ps_headset_gpio, 1);
+
+    }
+
+    return 0;
+
+
+exit:
+    return ret;
+}
+
 static int fsa4480_probe(struct i2c_client *i2c,
 			 const struct i2c_device_id *id)
 {
@@ -548,12 +656,15 @@ static int fsa4480_probe(struct i2c_client *i2c,
 
 	mutex_init(&fsa_priv->notification_lock);
 	i2c_set_clientdata(i2c, fsa_priv);
+	fsa4480_parse_dt(fsa_priv);
+	fsa4480_hw_init(fsa_priv);
 
 	INIT_WORK(&fsa_priv->usbc_analog_work,
 		  fsa4480_usbc_analog_work_fn);
 
 	BLOCKING_INIT_NOTIFIER_HEAD(&fsa_priv->fsa4480_notifier);
-
+	fsa_priv_global = fsa_priv;
+	
 	return 0;
 
 err_supply:

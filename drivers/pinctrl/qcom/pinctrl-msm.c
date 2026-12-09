@@ -30,6 +30,7 @@
 #include <linux/suspend.h>
 #include <linux/notifier.h>
 #include <linux/syscore_ops.h>
+#include <trace/events/power.h>
 
 #include "../core.h"
 #include "../pinconf.h"
@@ -699,6 +700,38 @@ static void msm_gpio_set(struct gpio_chip *chip, unsigned offset, int value)
 #ifdef CONFIG_DEBUG_FS
 #include <linux/seq_file.h>
 
+
+int suspend_gpio_show = 0;
+module_param_named(suspend_gpio_show, suspend_gpio_show, int, 0644);
+
+void oem_info(const char *fmt, ...)
+{
+	va_list args;
+	static unsigned char tmp[150];
+	static unsigned char *s = tmp;
+	unsigned char *e = tmp + 150;
+	int n = 0;
+
+	if (s >= e) {
+		pr_info("oem-gpio error.\n");
+		return;
+	}
+
+	va_start(args, fmt);
+	n = vsnprintf(s, INT_MAX,fmt, args);
+	va_end(args);
+	if (n >= 0){
+		s += n;
+	}
+
+	if (fmt[0] == '\n') {
+		pr_info("%s", tmp);
+		s = tmp;
+		return;
+	}
+}
+EXPORT_SYMBOL_GPL(oem_info);
+
 static void msm_gpio_dbg_show_one(struct seq_file *s,
 				  struct pinctrl_dev *pctldev,
 				  struct gpio_chip *chip,
@@ -744,14 +777,27 @@ static void msm_gpio_dbg_show_one(struct seq_file *s,
 	else
 		val = !!(io_reg & BIT(g->in_bit));
 
-	seq_printf(s, " %-8s: %-3s", g->name, is_out ? "out" : "in");
-	seq_printf(s, " %-4s func%d", val ? "high" : "low", func);
-	seq_printf(s, " %dmA", msm_regval_to_drive(drive));
-	if (pctrl->soc->pull_no_keeper)
-		seq_printf(s, " %s", pulls_no_keeper[pull]);
-	else
-		seq_printf(s, " %s", pulls_keeper[pull]);
-	seq_puts(s, "\n");
+	if (s) {
+		seq_printf(s, " %-8s: %-3s", g->name, is_out ? "out" : "in");
+		seq_printf(s, " %-4s func%d", val ? "high" : "low", func);
+		seq_printf(s, " %dmA", msm_regval_to_drive(drive));
+		if (pctrl->soc->pull_no_keeper)
+			seq_printf(s, " %s", pulls_no_keeper[pull]);
+		else
+			seq_printf(s, " %s", pulls_keeper[pull]);
+		seq_puts(s, "\n");
+	} else {
+		if (suspend_gpio_show){
+			oem_info(" %-8s: %-3s ", g->name, is_out ? "out" : "in");
+			oem_info(" %-4s func%d ", val ? "high" : "low", func);
+			oem_info(" %dmA ", msm_regval_to_drive(drive));
+			if (pctrl->soc->pull_no_keeper)
+				oem_info(" %s", pulls_no_keeper[pull]);
+			else
+				oem_info(" %s", pulls_keeper[pull]);
+			oem_info("\n");
+		}
+	}
 }
 
 static void msm_gpio_dbg_show(struct seq_file *s, struct gpio_chip *chip)
@@ -761,6 +807,15 @@ static void msm_gpio_dbg_show(struct seq_file *s, struct gpio_chip *chip)
 
 	for (i = 0; i < chip->ngpio; i++, gpio++)
 		msm_gpio_dbg_show_one(s, NULL, chip, i, gpio);
+
+}
+
+static void gpio_dump_suspend_trace(void *unused, const char *action, int val, bool start)
+{
+	struct gpio_chip chip = msm_pinctrl_data->chip;
+	if (start && val > 0 && !strcmp("machine_suspend", action)) {
+		msm_gpio_dbg_show(NULL, &chip);
+	}
 }
 
 #else
@@ -2133,6 +2188,12 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 
 	dev_dbg(&pdev->dev, "Probed Qualcomm pinctrl driver\n");
 
+#ifdef CONFIG_DEBUG_FS
+	ret = register_trace_suspend_resume(gpio_dump_suspend_trace, NULL);
+	if (ret)
+		pr_info("register_trace_suspend_resume 001 failed.\n");
+#endif
+
 	return 0;
 }
 EXPORT_SYMBOL(msm_pinctrl_probe);
@@ -2145,6 +2206,9 @@ int msm_pinctrl_remove(struct platform_device *pdev)
 
 	unregister_restart_handler(&pctrl->restart_nb);
 
+#ifdef CONFIG_DEBUG_FS
+	unregister_trace_suspend_resume(gpio_dump_suspend_trace, NULL);
+#endif
 	return 0;
 }
 EXPORT_SYMBOL(msm_pinctrl_remove);

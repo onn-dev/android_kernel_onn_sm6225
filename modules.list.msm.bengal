@@ -74,6 +74,7 @@ secure_buffer.ko
 smem.ko
 socinfo.ko
 stub-regulator.ko
+device_info.ko
 ufs_qcom.ko
 arm_smmu.ko
 mem-offline.ko

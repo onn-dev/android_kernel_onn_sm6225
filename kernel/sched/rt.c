@@ -2299,7 +2299,7 @@ static void pull_rt_task(struct rq *this_rq)
 {
 	int this_cpu = this_rq->cpu, cpu;
 	bool resched = false;
-	struct task_struct *p, *push_task;
+	struct task_struct *p, *push_task, *src_curr;
 	struct rq *src_rq;
 	int rt_overload_count = rt_overloaded(this_rq);
 
@@ -2371,7 +2371,21 @@ static void pull_rt_task(struct rq *this_rq)
 			 * p if it is lower in priority than the
 			 * current task on the run queue
 			 */
-			if (p->prio < src_rq->curr->prio)
+			src_curr = READ_ONCE(src_rq->curr);
+
+			/*
+			 * Only skip the pull if the source CPU is freely
+			 * preemptible (!preempt_count) AND p has lower
+			 * priority than what is currently running there.
+			 * If the source CPU is in a preempt-disabled /
+			 * atomic section (preempt_count != 0), bypass this
+			 * guard and force the pull so the RT task is not
+			 * stranded behind a non-preemptible task.
+			 * Use src_curr consistently (single READ_ONCE snapshot)
+			 * to avoid a race where src_rq->curr changes between reads.
+			 */
+			if (!task_thread_info(src_curr)->preempt_count &&
+					p->prio < src_curr->prio)
 				goto skip;
 
 			if (is_migration_disabled(p)) {
