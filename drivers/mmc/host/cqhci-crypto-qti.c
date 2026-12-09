@@ -48,6 +48,8 @@ static void get_mmio_data(struct ice_mmio_data *data, struct cqhci_host *host)
 #if (IS_ENABLED(CONFIG_QTI_HW_KEY_MANAGER) || IS_ENABLED(CONFIG_QTI_HW_KEY_MANAGER_V1))
 	data->ice_hwkm_mmio = host->ice_hwkm_mmio;
 #endif
+	data->reprogram_key = host->mmc->crypto_reprogram_key;
+
 }
 
 static int cqhci_crypto_qti_keyslot_program(struct blk_keyslot_manager *ksm,

@@ -58,7 +58,13 @@ static struct nvmem_cell *nvmem_cell;
  * There is no API from TZ to re-enable the registers.
  * So the SDI cannot be re-enabled when it already by-passed.
  */
+//TINNO BEGIN, WTAT-224, control ramdump from TINNO_RAMDUMP_SUPPORT
+#ifdef ENABLE_RAMDUMP
 static int download_mode = 1;
+#else
+static int download_mode = 0;
+#endif
+//TINNO END, WTAT-224
 static struct kobject dload_kobj;
 
 static int in_panic;

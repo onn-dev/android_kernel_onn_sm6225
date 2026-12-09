@@ -9,6 +9,8 @@
 #include "walt.h"
 #include "trace.h"
 
+#define WALT_RT_PUSH_THRESHOLD_NS   500000
+
 static inline unsigned long walt_lb_cpu_util(int cpu)
 {
 	struct walt_rq *wrq = (struct walt_rq *) cpu_rq(cpu)->android_vendor_data1;
@@ -640,6 +642,180 @@ static int walt_lb_find_busiest_cpu(int dst_cpu, const cpumask_t *src_mask, int 
 }
 
 static DEFINE_RAW_SPINLOCK(walt_lb_migration_lock);
+
+
+static inline int has_pushable_tasks(struct rq *rq)
+{
+	return !plist_head_empty(&rq->rt.pushable_tasks);
+}
+
+static void find_rt_task_best_cpu(struct task_struct *rt_task, int start_cluster, int *best_cpu)
+{
+	int cpu;
+	unsigned long util, best_cpu_util = ULONG_MAX;
+	unsigned long best_cpu_util_cum = ULONG_MAX;
+	unsigned long util_cum;
+	unsigned long tutil = task_util(rt_task);
+	unsigned int best_idle_exit_latency = UINT_MAX;
+	unsigned int cpu_idle_exit_latency = UINT_MAX;
+	bool best_cpu_lt = true;
+	int i;
+
+	if (unlikely(walt_disabled))
+		return;
+
+	rcu_read_lock();
+	for (i = 0; i < num_sched_clusters; i++) {
+		for_each_cpu_and(cpu, cpu_active_mask, &cpu_array[start_cluster][i]) {
+			bool lt;
+
+			if (!cpu_active(cpu)) {
+				continue;
+			}
+
+			if (sched_cpu_high_irqload(cpu)) {
+				continue;
+			}
+
+			if (__cpu_overutilized(cpu, tutil)) {
+				continue;
+			}
+
+			util = cpu_util(cpu);
+
+			lt = (walt_low_latency_task(cpu_rq(cpu)->curr) ||
+				walt_nr_rtg_high_prio(cpu));
+
+			/*
+			 * When the best is suitable and the current is not,
+			 * skip it
+			 */
+			if (lt && !best_cpu_lt) {
+				continue;
+			}
+
+			/*
+			 * Either both are sutilable or unsuitable, load takes
+			 * precedence.
+			 */
+			if (!(best_cpu_lt ^ lt) && (util > best_cpu_util)) {
+				continue;
+			}
+
+			/*
+			 * If the previous CPU has same load, keep it as
+			 * best_cpu.
+			 */
+			if (best_cpu_util == util && *best_cpu == task_cpu(rt_task)) {
+				continue;
+			}
+
+			/*
+			 * If candidate CPU is the previous CPU, select it.
+			 * Otherwise, if its load is same with best_cpu and in
+			 * a shallower C-state, select it.  If all above
+			 * conditions are same, select the least cumulative
+			 * window demand CPU.
+			 */
+			cpu_idle_exit_latency = walt_get_idle_exit_latency(cpu_rq(cpu));
+
+			util_cum = cpu_util_cum(cpu);
+			if (cpu != task_cpu(rt_task) && best_cpu_util == util) {
+				if (best_idle_exit_latency < cpu_idle_exit_latency) {
+					continue;
+				}
+
+				if (best_idle_exit_latency == cpu_idle_exit_latency &&
+				    best_cpu_util_cum < util_cum) {
+					continue;
+				}
+			}
+
+			best_idle_exit_latency = cpu_idle_exit_latency;
+			best_cpu_util_cum = util_cum;
+			best_cpu_util = util;
+			*best_cpu = cpu;
+			best_cpu_lt = lt;
+			break;
+		}
+	}
+	rcu_read_unlock();
+}
+
+void rt_task_fixup(struct rq *rq)
+{
+	struct walt_rq *prev_wrq = (struct walt_rq *) rq->android_vendor_data1;
+	struct task_struct *rt_task = NULL;
+	struct walt_task_struct *wts_rt_task = NULL;
+	int best_cpu = -1, prev_cpu = cpu_of(rq);
+	u64 wallclock;
+	struct rq *dst_cpu_rq= NULL;
+	struct rq_flags rf;
+
+	/* If a RT task is pending for more than  WALT_RT_PUSH_THRESHOLD_NS on this cpu,
+	 * then find another cpu, in the same cluster, for this task.
+	 */
+
+
+	rq_lock(rq, &rf);
+	if (has_pushable_tasks(rq) && (preempt_count() > 0)) {
+
+		wallclock = walt_sched_clock();
+
+		// get highest pushable rt task on current cpu
+		rt_task = pick_highest_pushable_task(rq, prev_cpu);
+		if (rt_task) {
+			wts_rt_task = (struct walt_task_struct*)rt_task->android_vendor_data1;
+			if (wts_rt_task &&
+				((wallclock - wts_rt_task->last_wake_ts) > WALT_RT_PUSH_THRESHOLD_NS)) {
+
+				find_rt_task_best_cpu(rt_task, prev_wrq->cluster->id, &best_cpu);
+				trace_printk("new best cpu for starving task %s(%d) is %d\n",
+					     rt_task->comm, rt_task->pid, best_cpu);
+				if (best_cpu != -1 && best_cpu != prev_cpu) {
+					dst_cpu_rq = cpu_rq(best_cpu);
+					if (available_idle_cpu(best_cpu))
+						walt_kick_cpu(best_cpu);
+				} else {
+					goto unlock;
+				}
+
+				rt_task = pick_highest_pushable_task(rq, cpu_of(rq));
+				if (!rt_task) {
+					goto unlock;
+				}
+				if (cpumask_test_cpu(best_cpu, rt_task->cpus_ptr)) {
+					rq_unpin_lock(rq, &rf);
+					walt_detach_task(rt_task, rq, dst_cpu_rq);
+					rq_repin_lock(rq, &rf);
+					//raw_spin_lock(&dst_cpu_rq->__lock);
+					double_lock_balance(rq,dst_cpu_rq);
+					walt_attach_task(rt_task, dst_cpu_rq);
+					//raw_spin_unlock(&dst_cpu_rq->__lock);
+					double_unlock_balance(rq,dst_cpu_rq);
+					printk_deferred("[%s][%d]: RT task was runnable for more "
+							"than %d ns on CPU %d, moved it to CPU %d "
+							"(%s-%d)\n", __func__, __LINE__,
+							WALT_RT_PUSH_THRESHOLD_NS, prev_cpu,
+							best_cpu, rt_task->comm, rt_task->pid);
+					trace_printk("[%s][%d]: RT task was runnable for more "
+							"than %d ns on CPU %d, moved it to CPU %d "
+							"(%s-%d)\n", __func__, __LINE__,
+							WALT_RT_PUSH_THRESHOLD_NS, prev_cpu,
+							best_cpu, rt_task->comm, rt_task->pid);
+				}
+				goto unlock;
+			}
+		}
+	}
+
+unlock:
+	rq_unlock(rq, &rf);
+	return;
+}
+
+
+
 void walt_lb_tick(struct rq *rq)
 {
 	int prev_cpu = rq->cpu, new_cpu, ret;
@@ -657,6 +833,7 @@ void walt_lb_tick(struct rq *rq)
 	if (!walt_fair_task(p))
 		return;
 
+	rt_task_fixup(rq);
 	walt_cfs_tick(rq);
 
 	if (!rq->misfit_task_load)
@@ -671,7 +848,6 @@ void walt_lb_tick(struct rq *rq)
 		walt_lb_check_for_rotation(rq);
 		goto out_unlock;
 	}
-
 	rcu_read_lock();
 	new_cpu = walt_find_energy_efficient_cpu(p, prev_cpu, 0, 1);
 	rcu_read_unlock();
@@ -714,12 +890,14 @@ out_unlock:
 	raw_spin_unlock_irqrestore(&walt_lb_migration_lock, flags);
 }
 
-static inline int has_pushable_tasks(struct rq *rq)
-{
-	return !plist_head_empty(&rq->rt.pushable_tasks);
-}
+//static inline int has_pushable_tasks(struct rq *rq)
+//{
+//	return !plist_head_empty(&rq->rt.pushable_tasks);
+//}
 
-#define WALT_RT_PULL_THRESHOLD_NS	250000
+//#define WALT_RT_PULL_THRESHOLD_NS	250000
+#define WALT_RT_PULL_THRESHOLD_NS   	250000
+
 static bool walt_balance_rt(struct rq *this_rq)
 {
 	int i, this_cpu = this_rq->cpu, src_cpu = this_cpu;

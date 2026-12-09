@@ -1,0 +1,4 @@
+# product info.
+config T_PRODUCT_INFO
+    tristate "T_PRODUCT_INFO"
+

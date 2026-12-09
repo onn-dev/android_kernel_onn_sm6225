@@ -1,0 +1,25 @@
+#
+# charger driver configuration
+#
+config CUST_CHG_NO_IBUS
+	tristate "tinno cust chg no ibus reg control"
+	help
+	  Say Y to enable
+
+config CHARGER_SC8960X
+	tristate "SC8960X charger driver"
+	depends on I2C
+	help
+	  Say Y here to enable support for SC8989X Charger Driver.	
+
+config CHARGER_SGM41515D
+	tristate "SGM41515D charger driver"
+	depends on I2C
+	help
+	  Say Y here to enable support for SGM41515D Charger Driver.	
+
+config TINNO_CW221X_FG
+	tristate "cw221x fg"
+	help
+	  Say Y here to enable support for cw221x fg.
+

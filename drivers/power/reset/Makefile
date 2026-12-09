@@ -39,3 +39,10 @@ obj-$(CONFIG_SYSCON_REBOOT_MODE) += syscon-reboot-mode.o
 obj-$(CONFIG_POWER_RESET_SC27XX) += sc27xx-poweroff.o
 obj-$(CONFIG_NVMEM_REBOOT_MODE) += nvmem-reboot-mode.o
 obj-$(CONFIG_PM_SILENT_MODE)   += silent_boot.o
+
+#TINNO BEGIN, WTAT-224, add TINNO_RAMDUMP_SUPPORT to control ramdump
+$(warning TINNO_RAMDUMP_SUPPORT = $(TINNO_RAMDUMP_SUPPORT))
+ifeq ($(TINNO_RAMDUMP_SUPPORT),true)
+subdir-ccflags-y += -DENABLE_RAMDUMP
+endif
+#TINNO END, WTAT-224
