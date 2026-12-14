@@ -128,7 +128,7 @@ static int fsa4480_usbc_event_changed_tcpc(enum typec_accessory acc)
 	//enum typec_accessory acc = ((struct ucsi_glink_constat_info *)ptr)->acc;
 	struct fsa4480_priv *fsa_priv = fsa_priv_global;
 	if (!fsa_priv) {
-		dev_dbg(dev,"%s:fsa_priv NULL",__func__);
+		pr_debug("%s: fsa_priv NULL\n", __func__);
 		return -EINVAL;
 	}
 	dev = fsa_priv->dev;
