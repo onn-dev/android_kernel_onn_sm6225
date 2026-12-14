@@ -31,7 +31,7 @@
 static int upm7610_set_bist_test_mode(struct tcpc_device *tcpc, bool en);
 static int upm7610_enter_bist_test_mode(struct tcpc_device *tcpc, bool en);
 static int upm7610_set_shutdown_power_mode(struct tcpc_device *tcpc, bool en);
-static inline upm7610_init_cfg_adjust(struct tcpc_device *tcpc);
+static inline int upm7610_init_cfg_adjust(struct tcpc_device *tcpc);
 
 #define UPM7610_DRV_VERSION	"2.0.6_MTK"
 
@@ -579,7 +579,7 @@ static inline int upm7610_init_cc_params(
 	return rv;
 }
 
-static inline upm7610_init_cfg_adjust(struct tcpc_device *tcpc)
+static inline int upm7610_init_cfg_adjust(struct tcpc_device *tcpc)
 {
 #if 0
     int data = 0;
