@@ -26,7 +26,6 @@ struct ice_mmio_data {
 #if (IS_ENABLED(CONFIG_QTI_HW_KEY_MANAGER) || IS_ENABLED(CONFIG_QTI_HW_KEY_MANAGER_V1))
 	void __iomem *ice_hwkm_mmio;
 #endif
-    bool reprogram_key;
 #if IS_ENABLED(CONFIG_QTI_HW_KEY_MANAGER_V1)
 	struct device *dev;
 	void __iomem *km_base;
