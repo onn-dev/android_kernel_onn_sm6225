@@ -1355,6 +1355,33 @@ static ssize_t store_charge_now_enable(struct device *dev, struct device_attribu
 
 static DEVICE_ATTR(charge_now_enable, 0664, show_charge_now_enable, store_charge_now_enable);
 
+static bool charging_enabled = true;
+
+static ssize_t charging_enabled_show(struct device *dev, struct device_attribute *attr,
+				     char *buf)
+{
+	return sprintf(buf, "%d\n", charging_enabled);
+}
+
+static ssize_t charging_enabled_store(struct device *dev, struct device_attribute *attr,
+				      const char *buf, size_t size)
+{
+	struct tn_charger *pinfo = dev->driver_data;
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+
+	charging_enabled = val;
+	_wake_up_charger(pinfo);
+
+	return size;
+}
+
+static DEVICE_ATTR_RW(charging_enabled);
+
 static ssize_t Pump_Express_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
@@ -2512,6 +2539,12 @@ static void charger_check_status(struct tn_charger *info)
 		chr_err("TARGET_BUILD_MINI_VERSION AGING TEST,allow charging!!\n");
 #endif
 
+	if (!charging_enabled) {
+		chr_info("charging disabled, stop charging\n");
+		charging = false;
+		goto stop_charging;
+	}
+
 	if((uisoc >= 80 ) && (reduce_aging_enable == true))
 	{
 		if (charge_now_enable == false) {
@@ -3439,6 +3472,10 @@ static int tn_charger_setup_files(struct platform_device *pdev)
 		goto _out;
 
 	ret = device_create_file(&(pdev->dev), &dev_attr_charge_now_enable);
+	if (ret)
+		goto _out;
+
+	ret = device_create_file(&(pdev->dev), &dev_attr_charging_enabled);
 	if (ret)
 		goto _out;
 	return 0;
