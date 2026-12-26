@@ -76,6 +76,9 @@
 #define GEN1_U3_EXIT_RSP_RX_CLK(n)	(n)
 #define GEN1_U3_EXIT_RSP_RX_CLK_MASK	GEN1_U3_EXIT_RSP_RX_CLK(0xff)
 
+/* Global USB2 PHY Configuration Register */
+#define DWC3_GUSB2PHYCFG_EUSB2OPMODE	BIT(14)
+
 /* AHB2PHY register offsets */
 #define PERIPH_SS_AHB2PHY_TOP_CFG 0x10
 
@@ -510,6 +513,12 @@ struct dwc3_msm {
 	struct clk		*bus_aggr_clk;
 	struct clk		*noc_aggr_clk;
 	struct clk		*cfg_ahb_clk;
+	struct clk		*cfg_noc_clk;
+	struct clk		*noc_aggr_north_ahb_clk;
+	struct clk		*noc_aggr_south_ahb_clk;
+	struct clk		*noc_aggr_north_axi_clk;
+	struct clk		*noc_aggr_south_axi_clk;
+	struct clk		*noc_sys_clk;
 	struct reset_control	*core_reset;
 	struct regulator	*dwc3_gdsc;
 
@@ -2999,6 +3008,7 @@ static int dwc3_msm_link_clk_reset(struct dwc3_msm *mdwc, bool assert)
 
 	if (assert) {
 		disable_irq(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
+		disable_irq_wake(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
 		/* Using asynchronous block reset to the hardware */
 		dev_dbg(mdwc->dev, "block_reset ASSERT\n");
 		clk_disable_unprepare(mdwc->utmi_clk);
@@ -3018,6 +3028,7 @@ static int dwc3_msm_link_clk_reset(struct dwc3_msm *mdwc, bool assert)
 		clk_prepare_enable(mdwc->core_clk);
 		clk_prepare_enable(mdwc->sleep_clk);
 		clk_prepare_enable(mdwc->utmi_clk);
+		enable_irq_wake(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
 		enable_irq(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
 	}
 
@@ -3628,7 +3639,7 @@ static void msm_dwc3_perf_vote_enable(struct dwc3_msm *mdwc, bool enable);
 static void configure_usb_wakeup_interrupt(struct dwc3_msm *mdwc,
 	struct usb_irq *uirq, unsigned int polarity, bool enable)
 {
-	if (uirq && enable && !uirq->enable) {
+	if (uirq && uirq->irq && enable && !uirq->enable) {
 		dbg_event(0xFF, "PDC_IRQ_EN", uirq->irq);
 		dbg_event(0xFF, "PDC_IRQ_POL", polarity);
 		/* clear any pending interrupt */
@@ -3639,7 +3650,7 @@ static void configure_usb_wakeup_interrupt(struct dwc3_msm *mdwc,
 		uirq->enable = true;
 	}
 
-	if (uirq && !enable && uirq->enable) {
+	if (uirq && uirq->irq && !enable && uirq->enable) {
 		dbg_event(0xFF, "PDC_IRQ_DIS", uirq->irq);
 		disable_irq_wake(uirq->irq);
 		disable_irq_nosync(uirq->irq);
@@ -3819,7 +3830,7 @@ static int dwc3_clk_enable_disable(struct dwc3_msm *mdwc, bool enable, bool togg
 	long core_clk_rate;
 
 	if (!enable)
-		goto disable_bus_aggr_clk;
+		goto disable_noc_sys_clk;
 
 	if (toggle_sleep) {
 		ret = clk_prepare_enable(mdwc->sleep_clk);
@@ -3870,9 +3881,56 @@ static int dwc3_clk_enable_disable(struct dwc3_msm *mdwc, bool enable, bool togg
 		goto disable_utmi_clk;
 	}
 
+	ret = clk_prepare_enable(mdwc->cfg_noc_clk);
+	if (ret < 0) {
+		dev_err(mdwc->dev, "%s: cfg_noc_clk enable failed\n", __func__);
+		goto disable_bus_aggr_clk;
+	}
+
+	ret = clk_prepare_enable(mdwc->noc_aggr_north_ahb_clk);
+	if (ret < 0) {
+		dev_err(mdwc->dev, "%s: noc_aggr_north_ahb_clk enable failed\n", __func__);
+		goto disable_cfg_noc_clk;
+	}
+
+	ret = clk_prepare_enable(mdwc->noc_aggr_south_ahb_clk);
+	if (ret < 0) {
+		dev_err(mdwc->dev, "%s: noc_aggr_south_ahb_clk enable failed\n", __func__);
+		goto disable_noc_aggr_north_ahb_clk;
+	}
+
+	ret = clk_prepare_enable(mdwc->noc_aggr_north_axi_clk);
+	if (ret < 0) {
+		dev_err(mdwc->dev, "%s: noc_aggr_north_axi_clk enable failed\n", __func__);
+		goto disable_noc_aggr_south_ahb_clk;
+	}
+
+	ret = clk_prepare_enable(mdwc->noc_aggr_south_axi_clk);
+	if (ret < 0) {
+		dev_err(mdwc->dev, "%s: noc_aggr_south_axi_clk enable failed\n", __func__);
+		goto disable_noc_aggr_north_axi_clk;
+	}
+
+	ret = clk_prepare_enable(mdwc->noc_sys_clk);
+	if (ret < 0) {
+		dev_err(mdwc->dev, "%s: noc_sys_clk enable failed\n", __func__);
+		goto disable_noc_aggr_south_axi_clk;
+	}
 	return 0;
 
 	/* Disable clocks */
+disable_noc_sys_clk:
+	clk_disable_unprepare(mdwc->noc_sys_clk);
+disable_noc_aggr_south_axi_clk:
+	clk_disable_unprepare(mdwc->noc_aggr_south_axi_clk);
+disable_noc_aggr_north_axi_clk:
+	clk_disable_unprepare(mdwc->noc_aggr_north_axi_clk);
+disable_noc_aggr_south_ahb_clk:
+	clk_disable_unprepare(mdwc->noc_aggr_south_ahb_clk);
+disable_noc_aggr_north_ahb_clk:
+	clk_disable_unprepare(mdwc->noc_aggr_north_ahb_clk);
+disable_cfg_noc_clk:
+	clk_disable_unprepare(mdwc->cfg_noc_clk);
 disable_bus_aggr_clk:
 	clk_disable_unprepare(mdwc->bus_aggr_clk);
 disable_utmi_clk:
@@ -3945,6 +4003,7 @@ static void dwc3_msm_suspend_phy(struct dwc3_msm *mdwc)
 
 	if (mdwc->lpm_flags & MDWC3_USE_PWR_EVENT_IRQ_FOR_WAKEUP) {
 		dwc3_msm_set_pwr_events(mdwc, true);
+		enable_irq_wake(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
 		enable_irq(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
 	}
 }
@@ -4087,8 +4146,10 @@ static int dwc3_msm_suspend(struct dwc3_msm *mdwc, bool force_power_collapse,
 	}
 
 	if (mdwc->use_pwr_event_for_wakeup &&
-			!(mdwc->lpm_flags & MDWC3_SS_PHY_SUSPEND) && enable_wakeup)
+			!(mdwc->lpm_flags & MDWC3_SS_PHY_SUSPEND) && enable_wakeup) {
+		enable_irq_wake(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
 		enable_irq(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
+	}
 
 	dev_info(mdwc->dev, "DWC3 in low power mode\n");
 	dbg_event(0xFF, "Ctl Sus", atomic_read(&mdwc->in_lpm));
@@ -4215,6 +4276,7 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 	atomic_set(&mdwc->in_lpm, 0);
 
 	/* enable power evt irq for IN P3 detection */
+	enable_irq_wake(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
 	enable_irq(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
 
 	/* Disable HSPHY auto suspend */
@@ -4686,6 +4748,30 @@ static int dwc3_msm_get_clk_gdsc(struct dwc3_msm *mdwc)
 			return ret;
 		}
 	}
+
+	mdwc->cfg_noc_clk = devm_clk_get(mdwc->dev, "cfg_noc_clk");
+	if (IS_ERR(mdwc->cfg_noc_clk))
+		mdwc->cfg_noc_clk = NULL;
+
+	mdwc->noc_aggr_north_ahb_clk = devm_clk_get(mdwc->dev, "noc_aggr_north_ahb_clk");
+	if (IS_ERR(mdwc->noc_aggr_north_ahb_clk))
+		mdwc->noc_aggr_north_ahb_clk = NULL;
+
+	mdwc->noc_aggr_south_ahb_clk = devm_clk_get(mdwc->dev, "noc_aggr_south_ahb_clk");
+	if (IS_ERR(mdwc->noc_aggr_south_ahb_clk))
+		mdwc->noc_aggr_south_ahb_clk = NULL;
+
+	mdwc->noc_aggr_north_axi_clk = devm_clk_get(mdwc->dev, "noc_aggr_north_axi_clk");
+	if (IS_ERR(mdwc->noc_aggr_north_axi_clk))
+		mdwc->noc_aggr_north_axi_clk = NULL;
+
+	mdwc->noc_aggr_south_axi_clk = devm_clk_get(mdwc->dev, "noc_aggr_south_axi_clk");
+	if (IS_ERR(mdwc->noc_aggr_south_axi_clk))
+		mdwc->noc_aggr_south_axi_clk = NULL;
+
+	mdwc->noc_sys_clk = devm_clk_get(mdwc->dev, "noc_sys_clk");
+	if (IS_ERR(mdwc->noc_sys_clk))
+		mdwc->noc_sys_clk = NULL;
 
 	return 0;
 }
@@ -5985,9 +6071,8 @@ static int dwc3_msm_smmu_fault_handler(struct iommu_domain *domain, struct devic
 
 static int dwc3_msm_interconnect_vote_populate(struct dwc3_msm *mdwc)
 {
-	int ret_nom = 0, i = 0, j = 0, count = 0;
-	int ret_svs = 0, ret = 0;
-	u32 *vv_nom, *vv_svs;
+	int i = 0, j = 0, count = 0, ret = 0;
+	u32 *vv_nom = NULL, *vv_svs = NULL;
 
 	count = of_property_count_strings(mdwc->dev->of_node,
 						"interconnect-names");
@@ -5998,29 +6083,31 @@ static int dwc3_msm_interconnect_vote_populate(struct dwc3_msm *mdwc)
 
 	/* 2 signifies the two types of values avg & peak */
 	vv_nom = kzalloc(count * 2 * sizeof(*vv_nom), GFP_KERNEL);
-	if (!vv_nom)
-		return -ENOMEM;
-
-	vv_svs = kzalloc(count * 2 * sizeof(*vv_svs), GFP_KERNEL);
-	if (!vv_svs)
-		return -ENOMEM;
-
-	/* of_property_read_u32_array returns 0 on success */
-	ret_nom = of_property_read_u32_array(mdwc->dev->of_node,
-				"qcom,interconnect-values-nom",
-					vv_nom, count * 2);
-	if (ret_nom) {
-		dev_err(mdwc->dev, "Nominal values not found.\n");
-		ret = ret_nom;
+	if (!vv_nom) {
+		ret = -ENOMEM;
 		goto icc_err;
 	}
 
-	ret_svs = of_property_read_u32_array(mdwc->dev->of_node,
+	vv_svs = kzalloc(count * 2 * sizeof(*vv_svs), GFP_KERNEL);
+	if (!vv_svs) {
+		ret = -ENOMEM;
+		goto icc_err;
+	}
+
+	/* of_property_read_u32_array returns 0 on success */
+	ret = of_property_read_u32_array(mdwc->dev->of_node,
+				"qcom,interconnect-values-nom",
+					vv_nom, count * 2);
+	if (ret) {
+		dev_err(mdwc->dev, "Nominal values not found.\n");
+		goto icc_err;
+	}
+
+	ret = of_property_read_u32_array(mdwc->dev->of_node,
 				"qcom,interconnect-values-svs",
 					vv_svs, count * 2);
-	if (ret_svs) {
+	if (ret) {
 		dev_err(mdwc->dev, "Svs values not found.\n");
-		ret = ret_svs;
 		goto icc_err;
 	}
 
@@ -6961,6 +7048,17 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 			dev_dbg(mdwc->dev, "LU3:%08x\n",
 				dwc3_msm_read_reg(mdwc->base,
 					DWC31_LINK_LU3LFPSRXTIM(0)));
+		}
+
+		/*
+		 * Writing "GUSB2PHYCFG.eUSB2OPMODE = 1" addresses a USB2 host compliance
+		 * failure where TEST_J / TEST_K commands issued to the controller do not
+		 * result in proper D+ high / D- high signals.
+		 */
+		if (mdwc->use_eusb2_phy) {
+			reg = dwc3_msm_read_reg(mdwc->base, DWC3_GUSB2PHYCFG(0));
+			dwc3_msm_write_reg(mdwc->base, DWC3_GUSB2PHYCFG(0),
+				reg | DWC3_GUSB2PHYCFG_EUSB2OPMODE);
 		}
 
 		/* xHCI should have incremented child count as necessary */

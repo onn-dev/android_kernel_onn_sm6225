@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright (c) 2011-2017, 2020-2021, The Linux Foundation. All rights reserved.
 // Copyright (c) 2018, Linaro Limited
-// Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 
 #include <linux/irq.h>
 #include <linux/kernel.h>
@@ -66,6 +66,8 @@
 #define SLIMBUS_QMI_CHECK_FRAMER_STAT_RESP_MAX_MSG_LEN	7
 /* QMI response timeout of 500ms */
 #define SLIMBUS_QMI_RESP_TOUT	1000
+/* QMI handle ready timeout of 5s during SSR recovery */
+#define SLIM_QMI_HANDLE_TOUT	msecs_to_jiffies(5000)
 
 /* User defined commands */
 #define SLIM_USR_MC_GENERIC_ACK	0x25
@@ -1675,9 +1677,13 @@ static int qcom_slim_ngd_runtime_resume(struct device *dev)
 
 	mutex_lock(&ctrl->suspend_resume_lock);
 	if (!ctrl->qmi.handle) {
-		SLIM_WARN(ctrl, "%s QMI handle is NULL\n", __func__);
+		SLIM_WARN(ctrl, "%s QMI handle is NULL, wait for QMI ready\n", __func__);
 		mutex_unlock(&ctrl->suspend_resume_lock);
-		return 0;
+		ret = wait_for_completion_interruptible_timeout(&ctrl->qmi_up,
+								SLIM_QMI_HANDLE_TOUT);
+		if (ret <= 0)
+			return -ETIMEDOUT;
+		mutex_lock(&ctrl->suspend_resume_lock);
 	}
 
 	qcom_slim_ngd_enable_irq(ctrl);
@@ -1749,7 +1755,7 @@ static int qcom_slim_ngd_qmi_new_server(struct qmi_handle *hdl,
 	qmi->svc_info.sq_node = service->node;
 	qmi->svc_info.sq_port = service->port;
 
-	complete(&ctrl->qmi_up);
+	complete_all(&ctrl->qmi_up);
 
 	return 0;
 }
@@ -1851,7 +1857,9 @@ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 			"QCOM_SSR_BEFORE_SHUTDOWN", "slim_ngd_ssr_pdr-enter");
 		SLIM_INFO(ctrl, "SLIM SSR Before Shutdown\n");
 		if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN) {
+			/* Make sure the last dma xfer is finished */
 			mutex_lock(&ctrl->suspend_resume_lock);
+			mutex_lock(&ctrl->tx_lock);
 			ctrl->state = QCOM_SLIM_NGD_CTRL_SSR_GOING_DOWN;
 			/*
 			 * Mark capability_timeout to false here to handle
@@ -1867,6 +1875,7 @@ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 			qcom_slim_ngd_exit_dma(ctrl);
 			ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
 			SLIM_INFO(ctrl, "SLIM SSR down\n");
+			mutex_unlock(&ctrl->tx_lock);
 			mutex_unlock(&ctrl->suspend_resume_lock);
 		}
 
@@ -2190,12 +2199,20 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 		goto err_pdr_release;
 	}
 
-	return of_qcom_slim_ngd_register(dev, ctrl);
+	ret = of_qcom_slim_ngd_register(dev, ctrl);
+	if (ret) {
+		SLIM_ERR(ctrl, "qcom_slim_ngd_register failed ret:%d\n", ret);
+		goto err_pdr_release;
+	}
+
+	SLIM_INFO(ctrl, "NGD SB controller is up!\n");
+	return 0;
 
 err_pdr_release:
 	pdr_handle_release(ctrl->pdr);
 err_unregister_ssr:
 	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);
+
 remove_ipc_sysfs:
 	if (ctrl->ipc_slimbus_log)
 		ipc_log_context_destroy(ctrl->ipc_slimbus_log);
@@ -2211,16 +2228,14 @@ static int qcom_slim_ngd_ctrl_remove(struct platform_device *pdev)
 {
 	struct qcom_slim_ngd_ctrl *ctrl = platform_get_drvdata(pdev);
 
-	pdr_handle_release(ctrl->pdr);
-	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);
-
-	qcom_slim_ngd_unregister(ctrl);
+	platform_driver_unregister(&qcom_slim_ngd_driver);
 	if (ctrl->sysfs_created)
 		sysfs_remove_file(&pdev->dev.kobj,
 				  &dev_attr_debug_mask.attr);
 
 	ipc_log_context_destroy(ctrl->ipc_slimbus_log);
 	ctrl->ipc_slimbus_log = NULL;
+	qcom_slim_ngd_unregister(ctrl);
 
 	return 0;
 }
@@ -2230,6 +2245,9 @@ static int qcom_slim_ngd_remove(struct platform_device *pdev)
 	struct qcom_slim_ngd_ctrl *ctrl = platform_get_drvdata(pdev);
 
 	pm_runtime_disable(&pdev->dev);
+	pdr_handle_release(ctrl->pdr);
+	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);
+	slim_unregister_controller(&ctrl->ctrl);
 	qcom_slim_ngd_enable(ctrl, false);
 	qcom_slim_ngd_exit_dma(ctrl);
 	qcom_slim_ngd_qmi_svc_event_deinit(&ctrl->qmi);
